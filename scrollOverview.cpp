@@ -90,7 +90,6 @@
 #include "Window.hpp"
 
 static PHLWINDOW getOverviewFullscreenVisibilityWindow(const PHLWORKSPACE& workspace, const PHLWINDOW& fallback = {});
-static constexpr const char* OVERVIEW_SUBMAP = "scrolloverview";
 static constexpr auto        POST_DROP_PSEUDO_FOCUS_DURATION = std::chrono::milliseconds(100);
 static CScrollOverview*             g_pointerGrabOverview = nullptr;
 static bool                         g_finishingAdoptedNativeDrag    = false;
@@ -193,12 +192,12 @@ static xkb_keysym_t getOverviewKeysym(const IKeyboard::SKeyEvent& event) {
     return xkb_state_key_get_one_sym(STATE, event.keycode + 8);
 }
 
-static bool hasOverviewSubmap() {
-    return Keybinds::mgr() && Keybinds::mgr()->registry().hasSubmap(OVERVIEW_SUBMAP);
+static bool hasOverviewSubmap(const std::string& name) {
+    return Keybinds::mgr() && Keybinds::mgr()->registry().hasSubmap(name);
 }
 
-static bool isOverviewSubmapActive() {
-    return Keybinds::mgr() && Keybinds::mgr()->currentSubmap() == OVERVIEW_SUBMAP;
+static bool isOverviewSubmapActive(const std::string& name) {
+    return Keybinds::mgr() && Keybinds::mgr()->currentSubmap() == name;
 }
 
 static bool hasApplicableScrollKeybind(const IPointer::SAxisEvent& event) {
@@ -910,7 +909,9 @@ static bool moveOverviewScrollingTargetToWorkspaceEdge(const SP<Layout::ITarget>
     const auto SRC_COL_WIDTH = SRC_COL->getColumnWidth();
     SRC_COL->remove(target);
 
-    const int64_t INSERT_AFTER = side < 0 ? -1 : sc<int64_t>(ALGO->m_scrollingData->columns.size()) - 1;
+    const bool    REVERSED     = ALGO->m_scrollingData->controller && ALGO->m_scrollingData->controller->isReversed();
+    const bool    INSERT_FIRST = REVERSED ? side > 0 : side < 0;
+    const int64_t INSERT_AFTER = INSERT_FIRST ? -1 : sc<int64_t>(ALGO->m_scrollingData->columns.size()) - 1;
     const auto    NEW_COL      = ALGO->m_scrollingData->add(INSERT_AFTER, SRC_COL_WIDTH);
     NEW_COL->add(TDATA);
     ALGO->m_scrollingData->centerOrFitCol(NEW_COL);
@@ -950,7 +951,8 @@ static bool moveOverviewScrollingTargetNextToWindow(const SP<Layout::ITarget>& t
         if (ANCHOR_COL_IDX < 0)
             return false;
 
-        const bool    INSERT_BEFORE = direction == "l" || direction == "u";
+        const bool    REVERSED      = ALGO->m_scrollingData->controller && ALGO->m_scrollingData->controller->isReversed();
+        const bool    INSERT_BEFORE = REVERSED ? (direction == "r" || direction == "d") : (direction == "l" || direction == "u");
         const int64_t INSERT_AFTER  = INSERT_BEFORE ? ANCHOR_COL_IDX - 1 : ANCHOR_COL_IDX;
         const auto    NEW_COL      = ALGO->m_scrollingData->add(INSERT_AFTER, SRC_COL_WIDTH);
         NEW_COL->add(TDATA);
@@ -1077,7 +1079,8 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
     if (layout == ScrollOverview::Config::ELayout::AUTO)
         layout = PMONITOR && PMONITOR->logicalBox().height > PMONITOR->logicalBox().width ? ScrollOverview::Config::ELayout::HORIZONTAL : ScrollOverview::Config::ELayout::VERTICAL;
     sharedStateOwner             = scrollOverviews().empty();
-    usesSubmapKeybinds           = hasOverviewSubmap();
+    submapName                   = ScrollOverview::Config::getSubmapName();
+    usesSubmapKeybinds           = hasOverviewSubmap(submapName);
 
     applyWorkspaceAnimationOverrides();
     if (sharedStateOwner)
@@ -1322,7 +1325,7 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
         }
 
         if (FORWARDEDTOPLAYERRELEASE ||
-            (event.state == WL_POINTER_BUTTON_STATE_PRESSED && POINTERONTOPLAYER && usesSubmapKeybinds && isOverviewSubmapActive())) {
+            (event.state == WL_POINTER_BUTTON_STATE_PRESSED && POINTERONTOPLAYER && usesSubmapKeybinds && isOverviewSubmapActive(submapName))) {
             submapMouseClickPending = false;
             submapMouseClickButton  = 0;
 
@@ -1367,7 +1370,7 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
             submapMouseClickButton  = 0;
         };
         const auto     beginSubmapMouseClickPending = [&](uint32_t button) {
-            if (!usesSubmapKeybinds || !isOverviewSubmapActive())
+            if (!usesSubmapKeybinds || !isOverviewSubmapActive(submapName))
                 return false;
 
             submapMouseClickPending = true;
@@ -1382,7 +1385,7 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
                 return false;
             }
 
-            return !usesSubmapKeybinds || !isOverviewSubmapActive();
+            return !usesSubmapKeybinds || !isOverviewSubmapActive(submapName);
         };
         const auto     performClickAction = [&](uint32_t button) {
             if (!shouldRunDefaultClickAction(button))
@@ -1562,7 +1565,7 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
         if (info.cancelled || closing || scrollOverviewAt(g_pInputManager->getMouseCoordsInternal()).get() != this)
             return;
 
-        if (usesSubmapKeybinds && isOverviewSubmapActive() && hasApplicableScrollKeybind(e)) {
+        if (usesSubmapKeybinds && isOverviewSubmapActive(submapName) && hasApplicableScrollKeybind(e)) {
             if (scrollKeybindIsThrottled()) {
                 g_pendingMouseAxisBindTimeMs.reset();
                 info.cancelled = true;
@@ -4657,6 +4660,7 @@ void CScrollOverview::transferSharedStateOwnership() {
 
     successor->usesSubmapKeybinds   = usesSubmapKeybinds;
     successor->submapActive         = submapActive;
+    successor->submapName           = submapName;
     successor->previousSubmapName   = std::move(previousSubmapName);
     if (successor->usesSubmapKeybinds)
         successor->keyboardKeyHook.reset();
@@ -5743,6 +5747,21 @@ void CScrollOverview::reopen() {
     closeApplied        = false;
     closeRemovalPending = false;
     setClosing(false);
+
+    // When all monitors were closing, the shared state may still belong to a
+    // closing instance. Let it hand ownership to an open overview again.
+    for (const auto& overview : scrollOverviews()) {
+        auto* owner = overview ? dynamic_cast<CScrollOverview*>(overview.get()) : nullptr;
+        if (owner && owner->sharedStateOwner && owner->closing) {
+            owner->transferSharedStateOwnership();
+            break;
+        }
+    }
+
+    submapName         = ScrollOverview::Config::getSubmapName();
+    usesSubmapKeybinds = hasOverviewSubmap(submapName);
+    if (usesSubmapKeybinds)
+        keyboardKeyHook.reset();
     activateSubmapIfConfigured();
     emitFullscreenVisibilityState(Desktop::focusState()->window(), true);
     *scale = ScrollOverview::Config::getScale(pMonitor.lock());
@@ -6029,7 +6048,7 @@ void CScrollOverview::activateSubmapIfConfigured() {
 
     previousSubmapName = Keybinds::mgr()->currentSubmap();
 
-    const auto RESULT = Config::Actions::setSubmap(OVERVIEW_SUBMAP);
+    const auto RESULT = Config::Actions::setSubmap(submapName);
     if (!RESULT) {
         usesSubmapKeybinds = false;
         return;
@@ -6043,7 +6062,7 @@ void CScrollOverview::restoreSubmapIfActive() {
         return;
 
     const auto CURRENT = Keybinds::mgr()->currentSubmap();
-    if (CURRENT == OVERVIEW_SUBMAP) {
+    if (CURRENT == submapName) {
         (void)Config::Actions::setSubmap(previousSubmapName.empty() ? "reset" : previousSubmapName);
     }
 
@@ -6051,7 +6070,7 @@ void CScrollOverview::restoreSubmapIfActive() {
 }
 
 bool CScrollOverview::dispatchSubmapMouseClick(uint32_t button) {
-    if (!usesSubmapKeybinds || !isOverviewSubmapActive() || !Keybinds::mgr() || !g_pInputManager)
+    if (!usesSubmapKeybinds || !isOverviewSubmapActive(submapName) || !Keybinds::mgr() || !g_pInputManager)
         return false;
 
     const auto KEYNAME = "mouse:" + std::to_string(button);
@@ -6059,7 +6078,7 @@ bool CScrollOverview::dispatchSubmapMouseClick(uint32_t button) {
     const auto BINDS   = Keybinds::mgr()->registry().binds();
 
     const auto KEYBIND = std::ranges::find_if(BINDS, [&](const auto& keybind) {
-        return keybind && keybind->enabled() && keybind->metadata().submap == OVERVIEW_SUBMAP &&
+        return keybind && keybind->enabled() && keybind->metadata().submap == submapName &&
             std::ranges::contains(keybind->keyNames(), KEYNAME) &&
             (keybind->modifierMask() == MODS || keybind->hasFlag(Keybinds::BIND_FLAG_IGNORE_MODS));
     });
